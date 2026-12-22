@@ -1,6 +1,7 @@
 {
   "domain": "esphome_mcp_bridge",
   "name": "ESPHome MCP Bridge",
+  "after_dependencies": ["zeroconf"],
   "codeowners": ["@jrigling"],
   "config_flow": true,
   "dependencies": ["hassio", "llm"],

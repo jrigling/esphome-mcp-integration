@@ -7,6 +7,7 @@ level, which let a subscription at ``LOG_LEVEL_NONE`` - an always-empty capture
 builder to pin the protobuf fields actually sent.
 """
 import asyncio
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -226,3 +227,40 @@ async def test_real_response_messages_are_decoded():
     on_message(SubscribeLogsResponse(message=f"{ESC}[0;32m[I][race:045]: Lap 3{ESC}[0m".encode()))
     result = await task
     assert result.lines == ["[I][race:045]: Lap 3"]
+
+
+# ---- zeroconf: never let aioesphomeapi own (and close) the host's instance ----
+
+
+async def test_zeroconf_instance_is_passed_to_the_api_client(monkeypatch):
+    """Without a client_factory, APIClient must receive the caller's zeroconf."""
+    aioesphomeapi = pytest.importorskip("aioesphomeapi")
+    created = {}
+    shared = object()
+
+    class RecordingClient(FakeClient):
+        def __init__(self, *args, **kwargs):
+            super().__init__()
+            created["kwargs"] = kwargs
+
+    monkeypatch.setattr(aioesphomeapi, "APIClient", RecordingClient)
+    await async_stream_device_logs(
+        "thingy.local", noise_psk="k", max_seconds=0, zeroconf_instance=shared,
+    )
+    assert created["kwargs"]["zeroconf_instance"] is shared
+
+
+async def test_supplied_zeroconf_is_shared_and_never_closed():
+    """aioesphomeapi treats a supplied instance as shared and leaves it open.
+
+    Pins the library behaviour the fix relies on: if a future aioesphomeapi
+    closed a caller's instance, HA's shared mDNS would go down again.
+    """
+    zeroconf_mod = pytest.importorskip("aioesphomeapi.zeroconf")
+    from zeroconf.asyncio import AsyncZeroconf
+
+    shared = MagicMock(spec=AsyncZeroconf)
+    manager = zeroconf_mod.ZeroconfManager(shared)
+    assert manager.get_async_zeroconf() is shared
+    await manager.async_close()
+    shared.async_close.assert_not_called()

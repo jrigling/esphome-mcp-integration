@@ -28,6 +28,7 @@ from typing import Any
 
 import voluptuous as vol
 import yaml
+from homeassistant.components import zeroconf
 from homeassistant.components.llm import LLMTools
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import HomeAssistant, callback
@@ -1202,6 +1203,9 @@ async def _capture_logs(
         host = address or creds["host"]
         flt = _make_log_filter(filter_args)
         try:
+            # HA's shared zeroconf: without it aioesphomeapi makes its own for
+            # .local names and closes HA's shared one on disconnect.
+            aiozc = await zeroconf.async_get_async_instance(hass)
             result = await async_stream_device_logs(
                 host,
                 port=creds["port"],
@@ -1212,6 +1216,7 @@ async def _capture_logs(
                 line_filter=flt,
                 on_line=on_line,
                 stop_event=stop_event,
+                zeroconf_instance=aiozc,
             )
         except DeviceLogError as err:
             device_error = str(err)
