@@ -40,7 +40,9 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v6
         with:
-          python-version: '3.13'
+          # Home Assistant 2026.11 requires Python 3.14; an older Python
+          # silently installs an older HA without the LLM tools platform.
+          python-version: '3.14'
 
       - name: Install Home Assistant + package
         run: |
@@ -48,7 +50,8 @@ jobs:
           pip install -e ".[dev]"
           # homeassistant.helpers.llm imports the conversation component, whose
           # deps (hassil, intents) aren't pulled by the base homeassistant pkg.
-          pip install homeassistant hassil home-assistant-intents
+          # Pinned to the minimum version in hacs.json.
+          pip install homeassistant==2026.11.0 hassil home-assistant-intents
 
       - name: Import + setup smoke test
         run: pytest tests/ha -v

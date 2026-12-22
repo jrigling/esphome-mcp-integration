@@ -3,7 +3,7 @@
     "step": {
       "user": {
         "title": "Set up ESPHome MCP Bridge",
-        "description": "This exposes the **ESPHome Builder** LLM API to AI agents through Home Assistant's MCP server, covering the full ESPHome development cycle (inventory, read/write YAML, validate, compile, upload, run, logs).\n\nAn ESPHome dashboard add-on (stable, beta, or dev) must be installed. Select **Submit** to enable it.",
+        "description": "This adds ESPHome tools to Home Assistant's built-in, admin-only **Home Assistant** LLM API, so AI agents using Home Assistant's MCP server can run the ESPHome development cycle (inventory, read/write YAML, validate, compile, upload, run, logs).\n\nAn ESPHome dashboard add-on (stable, beta, or dev) must be installed. Select **Submit** to enable it.",
         "data": {
           "allow_extra_files": "Allow editing non-YAML files"
         },
@@ -27,6 +27,12 @@
           "allow_extra_files": "Let agents read, create, and write files other than .yaml/.yml and use subdirectory paths (e.g. C++ in a custom components/ directory). secrets.yaml stays protected and files can never leave /config/esphome."
         }
       }
+    }
+  },
+  "issues": {
+    "device_builder_mcp_overlap": {
+      "title": "Some ESPHome MCP Bridge tools are deprecated",
+      "description": "ESPHome Device Builder's own MCP server is set up in Home Assistant, and it provides tools that replace these bridge tools: list_devices, read_yaml (YAML files), create_config, write_yaml, add_secret, validate, compile and run. They are marked deprecated and will be removed in a future release.\n\nThe bridge keeps the tools Device Builder lacks: upload without recompiling, clean, and non-YAML files. Its device logs and patch_yaml tools also stay; Device Builder 1.30 and later offers get_logs and edit_config for these.\n\nBefore switching an agent over, note that Home Assistant doesn't restrict Device Builder's MCP tools to admin users, and its get_config tool can read secrets.yaml. Only give that LLM API to agents and users you'd trust with flashing firmware."
     }
   }
 }

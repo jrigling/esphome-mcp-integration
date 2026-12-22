@@ -1,4 +1,4 @@
-"""Tests for the patch-apply logic used by esphome_patch_yaml.
+"""Tests for the patch-apply logic used by the patch_yaml tool.
 
 Lives under tests/ha because the helper is defined in the integration's llm
 module, which imports Home Assistant. Auto-skips without HA installed.

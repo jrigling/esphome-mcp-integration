@@ -54,9 +54,10 @@ def build(monkeypatch):
 
 async def run_tool(tool_cls, hass=None, **args):
     tool = tool_cls()
-    return await tool.async_call(
+    result = await tool.async_call(
         hass or FakeHass(), ha_llm.ToolInput(tool_name=tool.name, tool_args=args), CTX
     )
+    return result.data
 
 
 async def test_validate_success_is_trimmed(build):

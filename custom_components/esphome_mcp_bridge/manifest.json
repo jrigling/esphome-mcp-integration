@@ -3,7 +3,7 @@
   "name": "ESPHome MCP Bridge",
   "codeowners": ["@jrigling"],
   "config_flow": true,
-  "dependencies": ["hassio"],
+  "dependencies": ["hassio", "llm"],
   "documentation": "https://github.com/jrigling/esphome-mcp-integration",
   "integration_type": "service",
   "iot_class": "local_polling",

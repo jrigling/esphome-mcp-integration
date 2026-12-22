@@ -1,4 +1,4 @@
-"""Tool-level tests for esphome_logs and esphome_job_status.
+"""Tool-level tests for the logs and job_status tools.
 
 They run the real tools against Home Assistant's ``llm`` helper types. The
 device side is the real ``async_stream_device_logs`` driven by a fake
@@ -163,11 +163,13 @@ CTX = ha_llm.LLMContext(platform="test", context=None, language=None, assistant=
 
 
 async def logs(hass, **args):
-    return await bridge.LogsTool().async_call(hass, call(bridge.LogsTool(), **args), CTX)
+    result = await bridge.LogsTool().async_call(hass, call(bridge.LogsTool(), **args), CTX)
+    return result.data
 
 
 async def status(hass, **args):
-    return await bridge.JobStatusTool().async_call(hass, call(bridge.JobStatusTool(), **args), CTX)
+    result = await bridge.JobStatusTool().async_call(hass, call(bridge.JobStatusTool(), **args), CTX)
+    return result.data
 
 
 # ---- device mode: the #10 fix and filtering ----------------------------------
@@ -319,7 +321,7 @@ async def test_background_capture_then_poll(wire):
     started = await logs(hass, configuration="thingy-race.yaml", background=True, max_seconds=1)
     assert started["status"] == "running"
     assert started["kind"] == "logs"
-    assert "esphome_job_status" in started["note"]
+    assert bridge.JOB_STATUS_TOOL in started["note"]
 
     done = await status(hass, job_id=started["job_id"], wait_seconds=5)
     assert done["status"] == "done"
