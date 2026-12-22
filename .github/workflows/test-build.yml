@@ -31,8 +31,18 @@ jobs:
         run: pytest -m "not integration"
 
   ha-setup:
-    name: HA setup smoke
+    name: HA setup smoke (${{ matrix.ha }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The minimum in hacs.json: Core reaches the Supervisor over TCP.
+          - ha: '2026.11.0'
+            aiohasupervisor: '0.8.1'
+          # Core reaches the Supervisor over its Unix socket.
+          - ha: '2026.12.3'
+            aiohasupervisor: '0.11.0'
     steps:
       - name: Checkout code
         uses: actions/checkout@v6
@@ -48,10 +58,11 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -e ".[dev]"
-          # homeassistant.helpers.llm imports the conversation component, whose
-          # deps (hassil, intents) aren't pulled by the base homeassistant pkg.
-          # Pinned to the minimum version in hacs.json.
-          pip install homeassistant==2026.11.0 hassil home-assistant-intents
+          # homeassistant.helpers.llm imports the conversation component, and
+          # the hassio component imports aiohasupervisor; the base homeassistant
+          # package pulls neither (hassil, intents, aiohasupervisor).
+          pip install homeassistant==${{ matrix.ha }} hassil home-assistant-intents \
+            aiohasupervisor==${{ matrix.aiohasupervisor }}
 
       - name: Import + setup smoke test
         run: pytest tests/ha -v

@@ -26,6 +26,7 @@ import time
 from collections.abc import Callable
 from typing import Any
 
+import aiohttp
 import voluptuous as vol
 import yaml
 from homeassistant.components import zeroconf
@@ -48,6 +49,11 @@ from esphome_mcp_client import (
     async_stream_device_logs,
 )
 from esphome_mcp_client.output import clean_output, trim_build_output, trim_validate_output
+
+try:  # HA 2026.12+: reach the Supervisor the way Core does, over its Unix socket
+    from homeassistant.components.hassio.handler import get_supervisor_connection
+except ImportError:  # HA 2026.11: Core itself still uses TCP + SUPERVISOR_TOKEN
+    get_supervisor_connection = None
 
 from .const import (
     ALLOWED_EXTENSIONS,
@@ -298,6 +304,35 @@ def _user_id(llm_context: llm.LLMContext) -> str | None:
     return context.user_id if context is not None else None
 
 
+def _supervisor(hass: HomeAssistant) -> tuple[SupervisorClient, aiohttp.ClientSession]:
+    """A Supervisor client on Core's own transport, and the session it uses.
+
+    HA 2026.12+ reaches the Supervisor over a Unix socket that identifies Core,
+    so no token is sent. Core's token used over TCP instead raises a Repairs
+    issue and stops working in HA 2027.6. Traffic through the Supervisor's
+    ingress proxy must use the returned session too. HA 2026.11 has no socket
+    helper, and Core itself still uses TCP + ``SUPERVISOR_TOKEN`` there.
+
+    The token is read from the environment on every call and never stored.
+    """
+    if get_supervisor_connection is not None:
+        conn = get_supervisor_connection(hass)
+        if conn.unix_socket is not None or os.environ.get("SUPERVISOR_TOKEN"):
+            client = SupervisorClient(
+                conn.session, base_url=str(conn.base_url), auth_headers=conn.auth_headers
+            )
+            return client, conn.session
+    else:
+        token = os.environ.get("SUPERVISOR_TOKEN")
+        if token:
+            session = async_get_clientsession(hass)
+            return SupervisorClient(session, token), session
+    raise ESPHomeMCPError(
+        "Cannot reach the Supervisor (no SUPERVISOR_SOCKET or SUPERVISOR_TOKEN) - "
+        "is Home Assistant running under the Supervisor?"
+    )
+
+
 async def _async_connection(
     hass: HomeAssistant, slug: str | None, user_id: str | None
 ):
@@ -308,15 +343,11 @@ async def _async_connection(
     same add-on over the same Supervisor-ingress connection. The Supervisor
     requires the ingress session to belong to an active admin user, so it is
     minted as ``user_id`` (the caller) rather than any ambient identity.
+
+    A proxied target is reached through the Supervisor's session; a direct one
+    (a classic dashboard without ingress) through HA's ordinary session.
     """
-    token = os.environ.get("SUPERVISOR_TOKEN")
-    if not token:
-        raise ESPHomeMCPError(
-            "SUPERVISOR_TOKEN is unavailable - is Home Assistant running under "
-            "the Supervisor?"
-        )
-    session = async_get_clientsession(hass)
-    supervisor = SupervisorClient(session, token)
+    supervisor, supervisor_session = _supervisor(hass)
     if not slug:
         slug = await supervisor.async_default_slug()
 
@@ -331,7 +362,9 @@ async def _async_connection(
         target = await supervisor.async_dashboard_target(slug)
         cache[slug] = target
     conn = await supervisor.open_dashboard_connection(target, user_id)
-    return session, conn, slug
+    if target.ingress_token is not None:
+        return supervisor_session, conn, slug
+    return async_get_clientsession(hass), conn, slug
 
 
 async def _async_dashboard(
@@ -593,12 +626,8 @@ class ListAddonsTool(_Tool):
     async def _async_run(
         self, hass: HomeAssistant, args: dict[str, Any], llm_context: llm.LLMContext
     ) -> dict[str, Any]:
-        token = os.environ.get("SUPERVISOR_TOKEN")
-        if not token:
-            return {"error": "SUPERVISOR_TOKEN unavailable; not running under Supervisor."}
-        session = async_get_clientsession(hass)
-        supervisor = SupervisorClient(session, token)
         try:
+            supervisor, _ = _supervisor(hass)
             addons = await supervisor.list_esphome_addons()
             default = await supervisor.async_default_slug() if addons else None
         except ESPHomeMCPError as err:

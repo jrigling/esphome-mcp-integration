@@ -11,10 +11,16 @@ proxy (``/ingress/<token>/...``): the request reaches the add-on *from* the
 Supervisor, satisfying the peer guard, and the trusted-ingress site skips auth
 because the Supervisor already authenticated us. See
 :meth:`SupervisorClient.async_dashboard_target`.
+
+The transport is the caller's choice. Home Assistant 2026.12 and later reach the
+Supervisor over its Unix socket, where the socket identifies the caller and no
+token is sent; the Supervisor flags Core's token used over TCP as deprecated.
+Pass that socket session, its base URL and empty ``auth_headers`` to use it.
 """
 from __future__ import annotations
 
 import logging
+from collections.abc import Mapping
 from dataclasses import dataclass
 
 import aiohttp
@@ -75,24 +81,33 @@ class DashboardConnection:
 class SupervisorClient:
     """Thin async wrapper over the Supervisor REST API.
 
-    ``session`` is an externally owned :class:`aiohttp.ClientSession` (in Home
-    Assistant, the shared session). ``token`` is the value of the
-    ``SUPERVISOR_TOKEN`` environment variable injected into HA Core.
+    ``session`` is an externally owned :class:`aiohttp.ClientSession` that
+    reaches ``base_url``. Authenticate with either:
+
+    - ``token``: the ``SUPERVISOR_TOKEN`` injected into HA Core, sent as a
+      bearer token (TCP to ``http://supervisor``), or
+    - ``auth_headers``: headers to send as-is. Over the Supervisor's Unix
+      socket they are empty, because the socket identifies the caller.
+
+    Proxied dashboard targets are built on ``base_url``, so their traffic must
+    use this same ``session``.
     """
 
     def __init__(
         self,
         session: aiohttp.ClientSession,
-        token: str,
+        token: str | None = None,
         base_url: str = SUPERVISOR_BASE_URL,
+        *,
+        auth_headers: Mapping[str, str] | None = None,
     ) -> None:
+        if auth_headers is None:
+            if not token:
+                raise ValueError("SupervisorClient needs a token or auth_headers")
+            auth_headers = {"Authorization": f"Bearer {token}"}
         self._session = session
-        self._token = token
+        self._headers = dict(auth_headers)
         self._base_url = base_url.rstrip("/")
-
-    @property
-    def _headers(self) -> dict[str, str]:
-        return {"Authorization": f"Bearer {self._token}"}
 
     async def _request(self, method: str, path: str, json: dict | None = None) -> dict:
         """Call a Supervisor endpoint and return the unwrapped ``data`` object.

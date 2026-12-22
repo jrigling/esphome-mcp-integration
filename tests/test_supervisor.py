@@ -143,3 +143,67 @@ async def test_open_connection_direct_target_has_no_auth(serve, session):
     conn = await client.open_dashboard_connection(target)
     assert conn.base_url == "http://5c53de3b-esphome:6052"
     assert conn.headers == {}
+
+
+# ---- transport / auth ----------------------------------------------------------
+
+
+def _headers_route(seen: list, data: object):
+    async def handler(request: web.Request) -> web.Response:
+        seen.append(request.headers.get("Authorization"))
+        return web.json_response(data)
+
+    return handler
+
+
+async def test_token_is_sent_as_bearer(serve, session):
+    seen: list = []
+    base = await serve(make_app([("GET", "/addons", _headers_route(seen, ADDONS_PAYLOAD))]))
+    await SupervisorClient(session, "tok", base_url=base).list_esphome_addons()
+    assert seen == ["Bearer tok"]
+
+
+async def test_auth_headers_replace_the_token(serve, session):
+    seen: list = []
+    base = await serve(make_app([("GET", "/addons", _headers_route(seen, ADDONS_PAYLOAD))]))
+    client = SupervisorClient(session, base_url=base, auth_headers={"Authorization": "Bearer other"})
+    await client.list_esphome_addons()
+    assert seen == ["Bearer other"]
+
+
+def test_token_or_auth_headers_is_required(session):
+    with pytest.raises(ValueError, match="token or auth_headers"):
+        SupervisorClient(session)
+
+
+async def test_unix_socket_sends_no_token_and_proxies_ingress(tmp_path):
+    """HA 2026.12+ reaches the Supervisor over its Unix socket: no token is sent
+    (the socket identifies Core), and ingress traffic uses that same session."""
+    seen: list = []
+    info = {"result": "ok", "data": {"ingress_entry": "/api/hassio_ingress/tok123"}}
+
+    async def ingress(request: web.Request) -> web.Response:
+        return web.json_response({"cookie": request.headers.get("Cookie")})
+
+    app = make_app([
+        ("GET", "/addons", _headers_route(seen, ADDONS_PAYLOAD)),
+        ("GET", "/addons/5c53de3b_esphome/info", _headers_route(seen, info)),
+        ("POST", "/ingress/session", _session_route([])),
+        ("GET", "/ingress/tok123/devices", ingress),
+    ])
+    runner = web.AppRunner(app)
+    await runner.setup()
+    sock = str(tmp_path / "supervisor.sock")
+    await web.UnixSite(runner, sock).start()
+    try:
+        async with aiohttp.ClientSession(connector=aiohttp.UnixConnector(path=sock)) as unix:
+            client = SupervisorClient(unix, base_url="http://localhost", auth_headers={})
+            assert await client.async_default_slug() == "5c53de3b_esphome"
+            target = await client.async_dashboard_target("5c53de3b_esphome")
+            assert target == DashboardTarget("http://localhost/ingress/tok123", "tok123")
+            conn = await client.open_dashboard_connection(target, "user-1")
+            async with unix.get(f"{conn.base_url}/devices", headers=conn.headers) as resp:
+                assert await resp.json() == {"cookie": "ingress_session=sess-xyz"}
+        assert seen == [None, None]  # no Authorization header on either API call
+    finally:
+        await runner.cleanup()

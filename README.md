@@ -212,8 +212,9 @@ Before you point an agent at Device Builder's tools, be aware of these gaps:
   Assistant** LLM API, and dashboard sessions are opened as the calling user.
 - `secrets.yaml` / `secrets.yml` are blocked from read, write, create, and build.
 - Writes/creates/patches accept only `.yaml` / `.yml`.
-- Supervisor requests use the `SUPERVISOR_TOKEN` injected at runtime — no
-  credentials are stored.
+- Supervisor requests use Home Assistant's own connection to the Supervisor:
+  its Unix socket on 2026.12 and later (no token), or the `SUPERVISOR_TOKEN`
+  injected at runtime on 2026.11. No credentials are stored.
 
 ## Repository layout
 
