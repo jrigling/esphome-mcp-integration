@@ -8,6 +8,12 @@ for a bounded window.
 ``aioesphomeapi`` is imported lazily and kept out of the package's hard
 dependencies: Home Assistant already ships a pinned copy, and pinning our own
 could conflict with it. Inside HA it is always available.
+
+Inside Home Assistant, always pass HA's shared zeroconf as ``zeroconf_instance``
+(``await zeroconf.async_get_async_instance(hass)``). Without it, aioesphomeapi
+creates its own ``AsyncZeroconf`` to resolve ``.local`` names; HA hands back its
+shared instance, and aioesphomeapi's ``disconnect()`` then closes it, which stops
+mDNS for every other integration until HA restarts.
 """
 from __future__ import annotations
 
@@ -40,6 +46,7 @@ async def async_stream_device_logs(
     on_line: Callable[[str], None] | None = None,
     stop_event: asyncio.Event | None = None,
     client_factory: Callable[[], Any] | None = None,
+    zeroconf_instance: Any | None = None,
 ) -> CommandResult:
     """Capture a bounded window of a device's native-API logs.
 
@@ -51,6 +58,10 @@ async def async_stream_device_logs(
     protocol default ``0``, which is ``LOG_LEVEL_NONE`` - the device would send
     nothing. The device still caps it at the level its ``logger:`` was compiled
     with. The startup config dump is requested only when the filter includes it.
+
+    ``zeroconf_instance`` is handed to ``APIClient`` as-is. Supply the host's
+    shared ``Zeroconf``/``AsyncZeroconf`` (required inside Home Assistant): a
+    caller-supplied instance is used for mDNS lookups and never closed.
 
     ``client_factory`` exists for testing; production builds an
     ``aioesphomeapi.APIClient``.
@@ -71,6 +82,7 @@ async def async_stream_device_logs(
                 password,
                 noise_psk=noise_psk,
                 client_info="esphome-mcp-client",
+                zeroconf_instance=zeroconf_instance,
             )
 
     client = client_factory()

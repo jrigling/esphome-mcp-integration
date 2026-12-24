@@ -87,8 +87,8 @@ class DashboardClient:
 
     ``base_url`` and ``headers`` come from
     :meth:`SupervisorClient.open_dashboard_connection`: usually the Supervisor
-    ingress proxy (``http://supervisor/ingress/<token>``) plus an
-    ``ingress_session`` cookie, or a direct ``http://<hostname>:<port>`` URL
+    ingress proxy (``<supervisor base>/ingress/<token>``, on the Supervisor's
+    session) plus an ``ingress_session`` cookie, or a direct ``http://<hostname>:<port>`` URL
     with no headers for a classic dashboard.
     """
 

@@ -1,13 +1,14 @@
 {
   "domain": "esphome_mcp_bridge",
   "name": "ESPHome MCP Bridge",
+  "after_dependencies": ["zeroconf"],
   "codeowners": ["@jrigling"],
   "config_flow": true,
-  "dependencies": ["hassio"],
+  "dependencies": ["hassio", "llm"],
   "documentation": "https://github.com/jrigling/esphome-mcp-integration",
   "integration_type": "service",
   "iot_class": "local_polling",
   "issue_tracker": "https://github.com/jrigling/esphome-mcp-integration/issues",
-  "requirements": ["esphome-mcp-client==0.6.1"],
-  "version": "0.8.0"
+  "requirements": ["esphome-mcp-client==0.7.0"],
+  "version": "0.9.0"
 }

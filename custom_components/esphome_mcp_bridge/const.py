@@ -3,9 +3,8 @@ from __future__ import annotations
 
 DOMAIN = "esphome_mcp_bridge"
 
-# LLM API identifier exposed to the Home Assistant MCP server / agents.
-API_ID = "esphome_builder"
-API_NAME = "ESPHome Builder"
+# Title of the (single) config entry.
+ENTRY_TITLE = "ESPHome Builder"
 
 # Config/options key: when enabled, the read/create/write tools may operate on
 # files other than .yaml/.yml (e.g. C++ in a custom `components/` directory) and

@@ -19,7 +19,7 @@ from homeassistant.config_entries import (
 )
 from homeassistant.core import callback
 
-from .const import API_NAME, CONF_ALLOW_EXTRA_FILES, DEFAULT_ALLOW_EXTRA_FILES, DOMAIN
+from .const import CONF_ALLOW_EXTRA_FILES, DEFAULT_ALLOW_EXTRA_FILES, DOMAIN, ENTRY_TITLE
 
 
 class ESPHomeMCPBridgeConfigFlow(ConfigFlow, domain=DOMAIN):
@@ -36,7 +36,7 @@ class ESPHomeMCPBridgeConfigFlow(ConfigFlow, domain=DOMAIN):
 
         if user_input is not None:
             return self.async_create_entry(
-                title=API_NAME,
+                title=ENTRY_TITLE,
                 data={
                     CONF_ALLOW_EXTRA_FILES: user_input.get(
                         CONF_ALLOW_EXTRA_FILES, DEFAULT_ALLOW_EXTRA_FILES

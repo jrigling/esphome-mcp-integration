@@ -1,29 +1,25 @@
 """ESPHome MCP Bridge integration.
 
-Registers the ESPHome Builder LLM API so AI agents reaching Home Assistant
-through the MCP server can drive a full ESPHome development cycle.
+Provides ESPHome development tools to AI agents reaching Home Assistant through
+the MCP server. The tools live in the ``llm`` tools platform (``llm.py``), which
+Home Assistant's ``llm`` integration loads on its own and serves through the
+built-in, admin-only "Home Assistant" LLM API. Setup caches options and raises
+a Repairs issue for the deprecated tools once Device Builder's MCP is set up.
 """
 from __future__ import annotations
 
-import logging
-
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
-
-# Import the functions directly. A bare `from homeassistant.helpers import llm`
-# would be shadowed: importing the local `.llm` submodule below rebinds the
-# name `llm` in this package namespace to our own module.
-from homeassistant.helpers.llm import async_get_apis, async_register_api
+from homeassistant.helpers import issue_registry as ir
 
 from .const import (
-    API_ID,
     CONF_ALLOW_EXTRA_FILES,
     DEFAULT_ALLOW_EXTRA_FILES,
     DOMAIN,
 )
-from .llm import ESPHomeBuilderAPI
+from .llm import device_builder_mcp_entries
 
-_LOGGER = logging.getLogger(__name__)
+ISSUE_DEVICE_BUILDER_OVERLAP = "device_builder_mcp_overlap"
 
 
 def _store_options(hass: HomeAssistant, entry: ConfigEntry) -> None:
@@ -44,32 +40,37 @@ async def _async_options_updated(hass: HomeAssistant, entry: ConfigEntry) -> Non
     _store_options(hass, entry)
 
 
+def _update_overlap_issue(hass: HomeAssistant) -> None:
+    """Flag the deprecated tools once Device Builder's MCP server is set up."""
+    if device_builder_mcp_entries(hass):
+        ir.async_create_issue(
+            hass,
+            DOMAIN,
+            ISSUE_DEVICE_BUILDER_OVERLAP,
+            is_fixable=False,
+            severity=ir.IssueSeverity.WARNING,
+            translation_key=ISSUE_DEVICE_BUILDER_OVERLAP,
+            learn_more_url=(
+                "https://github.com/jrigling/esphome-mcp-integration"
+                "#device-builder-mcp"
+            ),
+        )
+    else:
+        ir.async_delete_issue(hass, DOMAIN, ISSUE_DEVICE_BUILDER_OVERLAP)
+
+
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Set up ESPHome MCP Bridge from a config entry."""
     hass.data.setdefault(DOMAIN, {})
     _store_options(hass, entry)
     entry.async_on_unload(entry.add_update_listener(_async_options_updated))
-
-    # Skip if already registered. On Home Assistant 2025.1 and earlier,
-    # async_register_api returns None (no unregister), so the API persists
-    # across reloads; this guard keeps a reload from raising "already
-    # registered".
-    if not any(api.id == API_ID for api in async_get_apis(hass)):
-        # Newer Home Assistant returns an unregister callback; older versions
-        # return None. Only wire up unload when we actually got a callback.
-        unregister = async_register_api(hass, ESPHomeBuilderAPI(hass))
-        if callable(unregister):
-            entry.async_on_unload(unregister)
-        _LOGGER.info("ESPHome MCP Bridge: registered LLM API '%s'", API_ID)
-
+    _update_overlap_issue(hass)
     return True
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Unload a config entry.
 
-    On Home Assistant versions whose async_register_api returns an unregister
-    callback, it was wired via async_on_unload. Older versions provide no
-    unregister hook, so the API stays registered until restart.
+    The tools platform stops offering tools once no entry is loaded.
     """
     return True

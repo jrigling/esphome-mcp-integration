@@ -1,7 +1,9 @@
-"""ESPHome MCP Bridge: LLM tools and API.
+"""ESPHome MCP Bridge: LLM tools platform.
 
-Exposes a full ESPHome development cycle to AI agents connecting through Home
-Assistant's MCP server:
+Home Assistant loads this module as the integration's LLM tools platform and
+calls :func:`async_get_tools`, which adds the ESPHome tools to the built-in,
+admin-only "Home Assistant" LLM API. That exposes a full ESPHome development
+cycle to AI agents connecting through Home Assistant's MCP server:
 
   discover add-ons -> inventory devices -> read / create / write YAML ->
   validate -> compile -> upload (flash) / run -> stream logs -> clean
@@ -24,9 +26,13 @@ import time
 from collections.abc import Callable
 from typing import Any
 
+import aiohttp
 import voluptuous as vol
 import yaml
-from homeassistant.core import HomeAssistant
+from homeassistant.components import zeroconf
+from homeassistant.components.llm import LLMTools
+from homeassistant.config_entries import ConfigEntryState
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import llm
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
@@ -44,10 +50,13 @@ from esphome_mcp_client import (
 )
 from esphome_mcp_client.output import clean_output, trim_build_output, trim_validate_output
 
+try:  # HA 2026.12+: reach the Supervisor the way Core does, over its Unix socket
+    from homeassistant.components.hassio.handler import get_supervisor_connection
+except ImportError:  # HA 2026.11: Core itself still uses TCP + SUPERVISOR_TOKEN
+    get_supervisor_connection = None
+
 from .const import (
     ALLOWED_EXTENSIONS,
-    API_ID,
-    API_NAME,
     BLOCKED_FILES,
     DEFAULT_ALLOW_EXTRA_FILES,
     DOMAIN,
@@ -73,6 +82,61 @@ BACKGROUND_LOG_MAX_SECONDS = 600
 DEFAULT_LOG_LINES = 500
 MAX_LOG_LINES = 5000
 MAX_LOG_CONTEXT = 20
+
+
+def _tool_name(short: str) -> str:
+    """Tools served through the platform must carry the domain prefix."""
+    return f"{DOMAIN}__{short}"
+
+
+LIST_ADDONS_TOOL = _tool_name("list_addons")
+LIST_DEVICES_TOOL = _tool_name("list_devices")
+READ_YAML_TOOL = _tool_name("read_yaml")
+CREATE_CONFIG_TOOL = _tool_name("create_config")
+WRITE_YAML_TOOL = _tool_name("write_yaml")
+PATCH_YAML_TOOL = _tool_name("patch_yaml")
+ADD_SECRET_TOOL = _tool_name("add_secret")
+VALIDATE_TOOL = _tool_name("validate")
+COMPILE_TOOL = _tool_name("compile")
+CLEAN_TOOL = _tool_name("clean")
+UPLOAD_TOOL = _tool_name("upload")
+RUN_TOOL = _tool_name("run")
+LOGS_TOOL = _tool_name("logs")
+JOB_STATUS_TOOL = _tool_name("job_status")
+
+# Bridge tools that ESPHome Device Builder's built-in MCP server also provides,
+# mapped to the Device Builder tool that replaces each. They're deprecated and
+# will be removed once Device Builder's tools are safe to switch to (issue #14).
+DEVICE_BUILDER_REPLACEMENTS = {
+    LIST_DEVICES_TOOL: "list_devices",
+    READ_YAML_TOOL: "get_config",
+    CREATE_CONFIG_TOOL: "create_device",
+    WRITE_YAML_TOOL: "update_config",
+    ADD_SECRET_TOOL: "set_secret",
+    VALIDATE_TOOL: "validate_config",
+    COMPILE_TOOL: "compile",
+    RUN_TOOL: "install",
+}
+
+
+def _deprecated(tool_name: str) -> str:
+    """Description prefix for a tool that Device Builder's MCP server replaces."""
+    return (
+        "DEPRECATED: ESPHome Device Builder's own MCP tools include "
+        f"'{DEVICE_BUILDER_REPLACEMENTS[tool_name]}'; prefer it when available. "
+    )
+
+
+def device_builder_mcp_entries(hass: HomeAssistant) -> list[Any]:
+    """HA ``mcp`` config entries connected to an ESPHome add-on's MCP server.
+
+    Supervisor discovery stores the announcing add-on's slug in the entry.
+    """
+    return [
+        entry
+        for entry in hass.config_entries.async_entries("mcp")
+        if "esphome" in str(entry.data.get("slug", "")).lower()
+    ]
 
 
 # --------------------------------------------------------------------------- #
@@ -240,6 +304,35 @@ def _user_id(llm_context: llm.LLMContext) -> str | None:
     return context.user_id if context is not None else None
 
 
+def _supervisor(hass: HomeAssistant) -> tuple[SupervisorClient, aiohttp.ClientSession]:
+    """A Supervisor client on Core's own transport, and the session it uses.
+
+    HA 2026.12+ reaches the Supervisor over a Unix socket that identifies Core,
+    so no token is sent. Core's token used over TCP instead raises a Repairs
+    issue and stops working in HA 2027.6. Traffic through the Supervisor's
+    ingress proxy must use the returned session too. HA 2026.11 has no socket
+    helper, and Core itself still uses TCP + ``SUPERVISOR_TOKEN`` there.
+
+    The token is read from the environment on every call and never stored.
+    """
+    if get_supervisor_connection is not None:
+        conn = get_supervisor_connection(hass)
+        if conn.unix_socket is not None or os.environ.get("SUPERVISOR_TOKEN"):
+            client = SupervisorClient(
+                conn.session, base_url=str(conn.base_url), auth_headers=conn.auth_headers
+            )
+            return client, conn.session
+    else:
+        token = os.environ.get("SUPERVISOR_TOKEN")
+        if token:
+            session = async_get_clientsession(hass)
+            return SupervisorClient(session, token), session
+    raise ESPHomeMCPError(
+        "Cannot reach the Supervisor (no SUPERVISOR_SOCKET or SUPERVISOR_TOKEN) - "
+        "is Home Assistant running under the Supervisor?"
+    )
+
+
 async def _async_connection(
     hass: HomeAssistant, slug: str | None, user_id: str | None
 ):
@@ -250,15 +343,11 @@ async def _async_connection(
     same add-on over the same Supervisor-ingress connection. The Supervisor
     requires the ingress session to belong to an active admin user, so it is
     minted as ``user_id`` (the caller) rather than any ambient identity.
+
+    A proxied target is reached through the Supervisor's session; a direct one
+    (a classic dashboard without ingress) through HA's ordinary session.
     """
-    token = os.environ.get("SUPERVISOR_TOKEN")
-    if not token:
-        raise ESPHomeMCPError(
-            "SUPERVISOR_TOKEN is unavailable - is Home Assistant running under "
-            "the Supervisor?"
-        )
-    session = async_get_clientsession(hass)
-    supervisor = SupervisorClient(session, token)
+    supervisor, supervisor_session = _supervisor(hass)
     if not slug:
         slug = await supervisor.async_default_slug()
 
@@ -273,7 +362,9 @@ async def _async_connection(
         target = await supervisor.async_dashboard_target(slug)
         cache[slug] = target
     conn = await supervisor.open_dashboard_connection(target, user_id)
-    return session, conn, slug
+    if target.ingress_token is not None:
+        return supervisor_session, conn, slug
+    return async_get_clientsession(hass), conn, slug
 
 
 async def _async_dashboard(
@@ -476,19 +567,54 @@ def _start_background_job(
     )
     response = job.to_dict()
     response["note"] = (
-        "Started in the background. Poll esphome_job_status with this job_id "
+        f"Started in the background. Poll {JOB_STATUS_TOOL} with this job_id "
         "(optionally with wait_seconds) until status is 'done' or 'error'."
     )
     return response
 
 
 # --------------------------------------------------------------------------- #
+# Tool base
+# --------------------------------------------------------------------------- #
+class _Tool(llm.Tool):
+    """Base for every bridge tool.
+
+    HA does not validate ``tool_args`` against ``parameters``, so this does it
+    to apply defaults, ranges and coercion before :meth:`_async_run`. A dict
+    result with an ``error`` is reported as a failed call (MCP ``isError``).
+    """
+
+    integration = DOMAIN
+
+    async def async_call(
+        self, hass: HomeAssistant, tool_input: llm.ToolInput, llm_context: llm.LLMContext
+    ) -> llm.ToolResult:
+        try:
+            args = self.parameters(tool_input.tool_args)
+        except vol.Invalid as err:
+            return llm.ToolResult(data={"error": f"Invalid arguments: {err}"}, error=True)
+        result = await self._async_run(hass, args, llm_context)
+        if isinstance(result, llm.ToolResult):
+            return result
+        return llm.ToolResult(data=result, error=result.get("error") is not None)
+
+    async def _async_run(
+        self, hass: HomeAssistant, args: dict[str, Any], llm_context: llm.LLMContext
+    ) -> dict[str, Any] | llm.ToolResult:
+        raise NotImplementedError
+
+
+# --------------------------------------------------------------------------- #
 # Discovery / inventory tools
 # --------------------------------------------------------------------------- #
-class ListAddonsTool(llm.Tool):
+class ListAddonsTool(_Tool):
     """Discover which ESPHome add-ons are installed (stable/beta/dev)."""
 
-    name = "esphome_list_addons"
+    name = LIST_ADDONS_TOOL
+    title = "List ESPHome add-ons"
+    annotations = llm.ToolAnnotations(
+        read_only=True, destructive=False, idempotent=True, open_world=False
+    )
     description = (
         "List the installed ESPHome dashboard add-ons (stable, beta, dev), with "
         "their slug, version, and running state, plus which one is used by "
@@ -497,15 +623,11 @@ class ListAddonsTool(llm.Tool):
     )
     parameters = vol.Schema({})
 
-    async def async_call(
-        self, hass: HomeAssistant, tool_input: llm.ToolInput, llm_context: llm.LLMContext
+    async def _async_run(
+        self, hass: HomeAssistant, args: dict[str, Any], llm_context: llm.LLMContext
     ) -> dict[str, Any]:
-        token = os.environ.get("SUPERVISOR_TOKEN")
-        if not token:
-            return {"error": "SUPERVISOR_TOKEN unavailable; not running under Supervisor."}
-        session = async_get_clientsession(hass)
-        supervisor = SupervisorClient(session, token)
         try:
+            supervisor, _ = _supervisor(hass)
             addons = await supervisor.list_esphome_addons()
             default = await supervisor.async_default_slug() if addons else None
         except ESPHomeMCPError as err:
@@ -526,11 +648,15 @@ class ListAddonsTool(llm.Tool):
         }
 
 
-class ListDevicesTool(llm.Tool):
+class ListDevicesTool(_Tool):
     """Inventory configured ESPHome devices with online status and versions."""
 
-    name = "esphome_list_devices"
-    description = (
+    name = LIST_DEVICES_TOOL
+    title = "List ESPHome devices"
+    annotations = llm.ToolAnnotations(
+        read_only=True, destructive=False, idempotent=True, open_world=False
+    )
+    description = _deprecated(LIST_DEVICES_TOOL) + (
         "List configured ESPHome devices: name, configuration filename, ESPHome "
         "version, target platform, loaded integrations, network address, and "
         "whether the device is currently online. Use this to take inventory "
@@ -538,12 +664,12 @@ class ListDevicesTool(llm.Tool):
     )
     parameters = vol.Schema({_ADDON_SLUG: str})
 
-    async def async_call(
-        self, hass: HomeAssistant, tool_input: llm.ToolInput, llm_context: llm.LLMContext
+    async def _async_run(
+        self, hass: HomeAssistant, args: dict[str, Any], llm_context: llm.LLMContext
     ) -> dict[str, Any]:
         try:
             client, slug = await _async_dashboard(
-                hass, tool_input.tool_args.get("addon_slug"), _user_id(llm_context)
+                hass, args.get("addon_slug"), _user_id(llm_context)
             )
             devices = await client.inventory()
         except ESPHomeMCPError as err:
@@ -554,23 +680,27 @@ class ListDevicesTool(llm.Tool):
 # --------------------------------------------------------------------------- #
 # Configuration file tools (filesystem)
 # --------------------------------------------------------------------------- #
-class ReadYamlTool(llm.Tool):
+class ReadYamlTool(_Tool):
     """Read an ESPHome YAML configuration file."""
 
-    name = "esphome_read_yaml"
-    description = (
+    name = READ_YAML_TOOL
+    title = "Read ESPHome file"
+    annotations = llm.ToolAnnotations(
+        read_only=True, destructive=False, idempotent=True, open_world=False
+    )
+    description = _deprecated(READ_YAML_TOOL) + (
         "Read a file from /config/esphome (typically an ESPHome YAML config) to "
-        "inspect it. With extra file access enabled, non-YAML files and "
+        "inspect it. Still the tool for non-YAML files. With extra file access enabled, non-YAML files and "
         "subdirectory paths (e.g. components/my_component/sensor.h) also work."
     )
     parameters = vol.Schema({vol.Required("filename"): str})
 
-    async def async_call(
-        self, hass: HomeAssistant, tool_input: llm.ToolInput, llm_context: llm.LLMContext
+    async def _async_run(
+        self, hass: HomeAssistant, args: dict[str, Any], llm_context: llm.LLMContext
     ) -> dict[str, Any]:
         try:
             filename = _guard(
-                tool_input.tool_args["filename"],
+                args["filename"],
                 allow_extra=_allow_extra_files(hass),
             )
         except ValueError as err:
@@ -585,13 +715,17 @@ class ReadYamlTool(llm.Tool):
         return {"filename": filename, "content": content}
 
 
-class CreateConfigTool(llm.Tool):
+class CreateConfigTool(_Tool):
     """Create a NEW ESPHome configuration file (fails if it already exists)."""
 
-    name = "esphome_create_config"
-    description = (
+    name = CREATE_CONFIG_TOOL
+    title = "Create ESPHome configuration"
+    annotations = llm.ToolAnnotations(
+        read_only=False, destructive=False, idempotent=False, open_world=False
+    )
+    description = _deprecated(CREATE_CONFIG_TOOL) + (
         "Create a new ESPHome YAML config in /config/esphome; fails if it already "
-        "exists (use esphome_write_yaml to modify). With extra file access "
+        f"exists (use {WRITE_YAML_TOOL} to modify). With extra file access "
         "enabled, also creates non-YAML files and subdirectory paths (e.g. C++ in "
         "components/my_component/); missing parent dirs are created."
     )
@@ -602,12 +736,12 @@ class CreateConfigTool(llm.Tool):
         }
     )
 
-    async def async_call(
-        self, hass: HomeAssistant, tool_input: llm.ToolInput, llm_context: llm.LLMContext
+    async def _async_run(
+        self, hass: HomeAssistant, args: dict[str, Any], llm_context: llm.LLMContext
     ) -> dict[str, Any]:
         try:
             filename = _guard(
-                tool_input.tool_args["filename"],
+                args["filename"],
                 require_yaml=True,
                 allow_extra=_allow_extra_files(hass),
             )
@@ -615,21 +749,25 @@ class CreateConfigTool(llm.Tool):
             return {"error": str(err)}
         path = os.path.join(ESPHOME_CONFIG_DIR, filename)
         if await hass.async_add_executor_job(os.path.exists, path):
-            return {"error": f"'{filename}' already exists; use esphome_write_yaml."}
+            return {"error": f"'{filename}' already exists; use {WRITE_YAML_TOOL}."}
         try:
             await hass.async_add_executor_job(
-                _write_file, path, tool_input.tool_args["content"]
+                _write_file, path, args["content"]
             )
         except OSError as err:
             return {"error": str(err)}
         return {"success": True, "filename": filename, "created": True}
 
 
-class WriteYamlTool(llm.Tool):
+class WriteYamlTool(_Tool):
     """Write (overwrite) an ESPHome YAML configuration file."""
 
-    name = "esphome_write_yaml"
-    description = (
+    name = WRITE_YAML_TOOL
+    title = "Write ESPHome file"
+    annotations = llm.ToolAnnotations(
+        read_only=False, destructive=True, idempotent=True, open_world=False
+    )
+    description = _deprecated(WRITE_YAML_TOOL) + (
         "Write or overwrite an ESPHome YAML config in /config/esphome; validate "
         "or compile afterward to confirm. With extra file access enabled, also "
         "writes non-YAML files and subdirectory paths (e.g. C++ in "
@@ -642,12 +780,12 @@ class WriteYamlTool(llm.Tool):
         }
     )
 
-    async def async_call(
-        self, hass: HomeAssistant, tool_input: llm.ToolInput, llm_context: llm.LLMContext
+    async def _async_run(
+        self, hass: HomeAssistant, args: dict[str, Any], llm_context: llm.LLMContext
     ) -> dict[str, Any]:
         try:
             filename = _guard(
-                tool_input.tool_args["filename"],
+                args["filename"],
                 require_yaml=True,
                 allow_extra=_allow_extra_files(hass),
             )
@@ -656,28 +794,32 @@ class WriteYamlTool(llm.Tool):
         path = os.path.join(ESPHOME_CONFIG_DIR, filename)
         try:
             await hass.async_add_executor_job(
-                _write_file, path, tool_input.tool_args["content"]
+                _write_file, path, args["content"]
             )
         except OSError as err:
             return {"error": str(err)}
         return {"success": True, "filename": filename}
 
 
-class PatchYamlTool(llm.Tool):
+class PatchYamlTool(_Tool):
     """Edit an existing ESPHome YAML configuration file via exact-match
     string replacements, without resending the whole file."""
 
-    name = "esphome_patch_yaml"
+    name = PATCH_YAML_TOOL
+    title = "Patch ESPHome file"
+    annotations = llm.ToolAnnotations(
+        read_only=False, destructive=True, idempotent=False, open_world=False
+    )
     description = (
         "Edit an existing file in /config/esphome by replacing one or more "
         "exact text snippets, instead of resending the whole file's content "
-        "like esphome_write_yaml requires. Each patch's 'old_string' must "
+        f"like {WRITE_YAML_TOOL} requires. Each patch's 'old_string' must "
         "match exactly once in the file (after any earlier patches in this "
         "same call have been applied) - zero matches or more than one is an "
         "error, so there's never ambiguity about what changed. Patches apply "
         "in the order given, and nothing is written to disk unless every "
         "patch succeeds (all-or-nothing). The file must already exist; use "
-        "esphome_create_config for a new file. With extra file access "
+        f"{CREATE_CONFIG_TOOL} for a new file. With extra file access "
         "enabled, also works on non-YAML files and subdirectory paths."
     )
     parameters = vol.Schema(
@@ -697,12 +839,12 @@ class PatchYamlTool(llm.Tool):
         }
     )
 
-    async def async_call(
-        self, hass: HomeAssistant, tool_input: llm.ToolInput, llm_context: llm.LLMContext
+    async def _async_run(
+        self, hass: HomeAssistant, args: dict[str, Any], llm_context: llm.LLMContext
     ) -> dict[str, Any]:
         try:
             filename = _guard(
-                tool_input.tool_args["filename"],
+                args["filename"],
                 require_yaml=True,
                 allow_extra=_allow_extra_files(hass),
             )
@@ -715,13 +857,13 @@ class PatchYamlTool(llm.Tool):
             return {
                 "error": (
                     f"File '{filename}' not found in {ESPHOME_CONFIG_DIR}; "
-                    "use esphome_create_config to create it."
+                    f"use {CREATE_CONFIG_TOOL} to create it."
                 )
             }
         except OSError as err:
             return {"error": str(err)}
 
-        patches = tool_input.tool_args["patches"]
+        patches = args["patches"]
         try:
             patched = await hass.async_add_executor_job(
                 _apply_patches, content, patches
@@ -755,11 +897,15 @@ class PatchYamlTool(llm.Tool):
         }
 
 
-class AddSecretTool(llm.Tool):
+class AddSecretTool(_Tool):
     """Insert a key into secrets.yaml (insert-only, write-only)."""
 
-    name = "esphome_add_secret"
-    description = (
+    name = ADD_SECRET_TOOL
+    title = "Add ESPHome secret"
+    annotations = llm.ToolAnnotations(
+        read_only=False, destructive=False, idempotent=False, open_world=False
+    )
+    description = _deprecated(ADD_SECRET_TOOL) + (
         "Add a secret to /config/esphome/secrets.yaml so a configuration's "
         "!secret references resolve. INSERT-ONLY and WRITE-ONLY: it never reads "
         "or returns existing secret values, and it returns an error if the key "
@@ -774,11 +920,11 @@ class AddSecretTool(llm.Tool):
         }
     )
 
-    async def async_call(
-        self, hass: HomeAssistant, tool_input: llm.ToolInput, llm_context: llm.LLMContext
+    async def _async_run(
+        self, hass: HomeAssistant, args: dict[str, Any], llm_context: llm.LLMContext
     ) -> dict[str, Any]:
-        key = tool_input.tool_args["key"]
-        value = tool_input.tool_args["value"]
+        key = args["key"]
+        value = args["value"]
         if not re.match(SECRET_KEY_PATTERN, key):
             return {
                 "error": (
@@ -799,14 +945,14 @@ class AddSecretTool(llm.Tool):
         except (OSError, ValueError) as err:
             return {"error": str(err)}
         # Deliberately never echo the value back.
-        _LOGGER.info("esphome_add_secret: inserted secret key '%s'", key)
+        _LOGGER.info("%s: inserted secret key '%s'", ADD_SECRET_TOOL, key)
         return {"success": True, "key": key, "created": True}
 
 
 # --------------------------------------------------------------------------- #
 # Build-cycle tools (dashboard WebSocket spawn protocol)
 # --------------------------------------------------------------------------- #
-class _BuildTool(llm.Tool):
+class _BuildTool(_Tool):
     """Base for tools that run a spawn command against one configuration."""
 
     # Subclasses set: name, description, _method (DashboardClient coroutine name).
@@ -820,10 +966,9 @@ class _BuildTool(llm.Tool):
         }
     )
 
-    async def async_call(
-        self, hass: HomeAssistant, tool_input: llm.ToolInput, llm_context: llm.LLMContext
+    async def _async_run(
+        self, hass: HomeAssistant, args: dict[str, Any], llm_context: llm.LLMContext
     ) -> dict[str, Any]:
-        args = tool_input.tool_args
         try:
             configuration = _guard(args["configuration"], require_yaml=True)
         except ValueError as err:
@@ -848,8 +993,12 @@ class _BuildTool(llm.Tool):
 class ValidateTool(_BuildTool):
     """Validate an ESPHome configuration without building it."""
 
-    name = "esphome_validate"
-    description = (
+    name = VALIDATE_TOOL
+    title = "Validate ESPHome configuration"
+    annotations = llm.ToolAnnotations(
+        read_only=True, destructive=False, idempotent=True, open_world=False
+    )
+    description = _deprecated(VALIDATE_TOOL) + (
         "Validate an ESPHome configuration file without building it. Returns the "
         "validator's warnings and errors and the exit code (0 = valid); the "
         "resolved-config dump is left out unless verbose=true. Run this after "
@@ -861,13 +1010,17 @@ class ValidateTool(_BuildTool):
 class CompileTool(_BuildTool):
     """Compile an ESPHome configuration into firmware."""
 
-    name = "esphome_compile"
-    description = (
+    name = COMPILE_TOOL
+    title = "Compile ESPHome firmware"
+    annotations = llm.ToolAnnotations(
+        read_only=False, destructive=False, idempotent=True, open_world=False
+    )
+    description = _deprecated(COMPILE_TOOL) + (
         "Compile an ESPHome configuration into firmware. Returns the build log "
         "and exit code (0 = success). Compilation runs to completion before the "
         "result is returned. For a slow first build (which downloads a toolchain "
         "and can exceed the client timeout), pass background=true to get a job_id "
-        "immediately, then poll esphome_job_status. Build progress noise is left "
+        f"immediately, then poll {JOB_STATUS_TOOL}. Build progress noise is left "
         "out of the log (warnings, errors and results are kept); verbose=true "
         "returns everything."
     )
@@ -886,7 +1039,11 @@ class CompileTool(_BuildTool):
 class CleanTool(_BuildTool):
     """Clean cached build files for a configuration."""
 
-    name = "esphome_clean"
+    name = CLEAN_TOOL
+    title = "Clean ESPHome build files"
+    annotations = llm.ToolAnnotations(
+        read_only=False, destructive=True, idempotent=True, open_world=False
+    )
     description = (
         "Delete cached build artifacts for an ESPHome configuration. Use this "
         "when a build behaves unexpectedly and you want a clean rebuild."
@@ -894,7 +1051,7 @@ class CleanTool(_BuildTool):
     _method = "clean"
 
 
-class _FlashTool(llm.Tool):
+class _FlashTool(_Tool):
     """Base for tools that take an optional target port (upload/run/logs)."""
 
     _method: str = ""
@@ -908,10 +1065,9 @@ class _FlashTool(llm.Tool):
         }
     )
 
-    async def async_call(
-        self, hass: HomeAssistant, tool_input: llm.ToolInput, llm_context: llm.LLMContext
+    async def _async_run(
+        self, hass: HomeAssistant, args: dict[str, Any], llm_context: llm.LLMContext
     ) -> dict[str, Any]:
-        args = tool_input.tool_args
         try:
             configuration = _guard(args["configuration"], require_yaml=True)
         except ValueError as err:
@@ -939,12 +1095,16 @@ class _FlashTool(llm.Tool):
 class UploadTool(_FlashTool):
     """Flash already-built (or freshly built) firmware to a device."""
 
-    name = "esphome_upload"
+    name = UPLOAD_TOOL
+    title = "Upload ESPHome firmware"
+    annotations = llm.ToolAnnotations(
+        read_only=False, destructive=True, idempotent=False, open_world=True
+    )
     description = (
         "Upload (flash) firmware for an ESPHome configuration to a device. "
         "'port' defaults to 'OTA' (over-the-air); pass a device IP/hostname or "
         "serial port to target it explicitly. Returns the upload log and exit "
-        "code. Pass background=true to run as a job and poll esphome_job_status."
+        f"code. Pass background=true to run as a job and poll {JOB_STATUS_TOOL}."
     )
     _method = "upload"
 
@@ -952,18 +1112,22 @@ class UploadTool(_FlashTool):
 class RunTool(_FlashTool):
     """Compile and upload in a single step."""
 
-    name = "esphome_run"
-    description = (
+    name = RUN_TOOL
+    title = "Compile and upload ESPHome firmware"
+    annotations = llm.ToolAnnotations(
+        read_only=False, destructive=True, idempotent=False, open_world=True
+    )
+    description = _deprecated(RUN_TOOL) + (
         "Compile an ESPHome configuration AND upload it to the device in one "
         "step (the equivalent of the dashboard 'Install' action). 'port' "
         "defaults to 'OTA'. Returns the combined build + upload log. Pass "
-        "background=true to run as a job and poll esphome_job_status."
+        f"background=true to run as a job and poll {JOB_STATUS_TOOL}."
     )
     _method = "run"
 
 
 def _make_log_filter(args: dict[str, Any]) -> LogFilter:
-    """Build a fresh LogFilter from validated esphome_logs arguments.
+    """Build a fresh LogFilter from validated logs-tool arguments.
 
     Raises ``re.error`` for an invalid ``/regex/`` search.
     """
@@ -1068,6 +1232,9 @@ async def _capture_logs(
         host = address or creds["host"]
         flt = _make_log_filter(filter_args)
         try:
+            # HA's shared zeroconf: without it aioesphomeapi makes its own for
+            # .local names and closes HA's shared one on disconnect.
+            aiozc = await zeroconf.async_get_async_instance(hass)
             result = await async_stream_device_logs(
                 host,
                 port=creds["port"],
@@ -1078,6 +1245,7 @@ async def _capture_logs(
                 line_filter=flt,
                 on_line=on_line,
                 stop_event=stop_event,
+                zeroconf_instance=aiozc,
             )
         except DeviceLogError as err:
             device_error = str(err)
@@ -1121,7 +1289,7 @@ async def _capture_logs(
 
 
 async def _run_logs_job(hass: HomeAssistant, job: Job, capture_args: dict[str, Any]) -> None:
-    """Background driver for esphome_logs(background=true)."""
+    """Background driver for the logs tool with background=true."""
     try:
         response = await _capture_logs(
             hass, **capture_args, on_line=job.lines.append, stop_event=job.stop_event
@@ -1147,10 +1315,14 @@ async def _run_logs_job(hass: HomeAssistant, job: Job, capture_args: dict[str, A
         job.finished_at = time.time()
 
 
-class LogsTool(llm.Tool):
+class LogsTool(_Tool):
     """Capture a bounded, filterable window of live device logs."""
 
-    name = "esphome_logs"
+    name = LOGS_TOOL
+    title = "Capture ESPHome device logs"
+    annotations = llm.ToolAnnotations(
+        read_only=True, destructive=False, idempotent=True, open_world=True
+    )
     description = (
         "Capture live logs from a running ESPHome device. Streams directly from "
         "the device when it is adopted in Home Assistant, otherwise via the "
@@ -1161,7 +1333,7 @@ class LogsTool(llm.Tool):
         "unless include_config_dump=true. A direct capture lasts at most "
         f"{SYNC_LOG_MAX_SECONDS}s; for longer captures, or to capture while "
         "something is triggered on the device, pass background=true, then poll "
-        "esphome_job_status (stop=true ends it early). 'max_lines' counts lines "
+        f"{JOB_STATUS_TOOL} (stop=true ends it early). 'max_lines' counts lines "
         "kept after filtering."
     )
     parameters = vol.Schema(
@@ -1188,13 +1360,9 @@ class LogsTool(llm.Tool):
         }
     )
 
-    async def async_call(
-        self, hass: HomeAssistant, tool_input: llm.ToolInput, llm_context: llm.LLMContext
+    async def _async_run(
+        self, hass: HomeAssistant, args: dict[str, Any], llm_context: llm.LLMContext
     ) -> dict[str, Any]:
-        try:
-            args = self.parameters(tool_input.tool_args)
-        except vol.Invalid as err:
-            return {"error": f"Invalid arguments: {err}"}
         try:
             configuration = _guard(args["configuration"], require_yaml=True)
         except ValueError as err:
@@ -1242,7 +1410,7 @@ class LogsTool(llm.Tool):
             response["max_seconds"] = max_seconds
             response["note"] = (
                 "Log capture started in the background. Trigger whatever you want "
-                "to observe, then poll esphome_job_status with this job_id "
+                f"to observe, then poll {JOB_STATUS_TOOL} with this job_id "
                 "(wait_seconds to block briefly); pass stop=true to end the "
                 f"capture early. It ends on its own after {max_seconds:g}s or "
                 f"{capture_args['max_lines']} kept lines."
@@ -1257,10 +1425,14 @@ class LogsTool(llm.Tool):
         return response
 
 
-class JobStatusTool(llm.Tool):
+class JobStatusTool(_Tool):
     """Poll (or stop) a background job."""
 
-    name = "esphome_job_status"
+    name = JOB_STATUS_TOOL
+    title = "Check ESPHome job"
+    annotations = llm.ToolAnnotations(
+        read_only=True, destructive=False, idempotent=True, open_world=False
+    )
     description = (
         "Check a background ESPHome job (compile/upload/run, or a log capture, "
         "started with background=true). Returns status ('running'/'done'/"
@@ -1281,13 +1453,9 @@ class JobStatusTool(llm.Tool):
         }
     )
 
-    async def async_call(
-        self, hass: HomeAssistant, tool_input: llm.ToolInput, llm_context: llm.LLMContext
-    ) -> dict[str, Any]:
-        try:
-            args = self.parameters(tool_input.tool_args)
-        except vol.Invalid as err:
-            return {"error": f"Invalid arguments: {err}"}
+    async def _async_run(
+        self, hass: HomeAssistant, args: dict[str, Any], llm_context: llm.LLMContext
+    ) -> dict[str, Any] | llm.ToolResult:
         job_id = args["job_id"]
         job = _job_registry(hass).get(job_id)
         if job is None:
@@ -1315,11 +1483,12 @@ class JobStatusTool(llm.Tool):
             response["omitted_lines"] = omitted
             if omitted:
                 response["note"] = _omitted_note(omitted)
-        return response
+        # A job that failed is reported in the data; the poll itself succeeded.
+        return llm.ToolResult(data=response)
 
 
 # --------------------------------------------------------------------------- #
-# The API
+# The LLM tools platform
 # --------------------------------------------------------------------------- #
 _API_PROMPT = (
     "You can manage ESPHome devices running inside Home Assistant across a full "
@@ -1328,19 +1497,28 @@ _API_PROMPT = (
     "/config/esphome, then validate, compile, upload (flash), run, and stream "
     "logs via the ESPHome dashboard. A typical flow is: list devices -> read or "
     "create a config -> write changes -> validate -> compile -> run (flash) -> "
-    "check logs. When scaffolding a new config, use esphome_add_secret to insert "
+    f"check logs. When scaffolding a new config, use {ADD_SECRET_TOOL} to insert "
     "any referenced secrets (it never overwrites existing ones). Never read, "
     "write, or build secrets.yaml directly. Calls that wait are cut off by "
     "proxies after about 45 seconds: run slow compiles/uploads with "
-    "background=true and poll esphome_job_status. esphome_logs captures at "
+    f"background=true and poll {JOB_STATUS_TOOL}. {LOGS_TOOL} captures at "
     "most 30 seconds directly; use background=true to capture longer or while "
     "the user triggers something, and narrow captures with level, tags and "
     "search. Prefer validating before compiling, and report exit codes and "
-    "relevant log lines back to the user. Prefer esphome_patch_yaml over "
-    "esphome_write_yaml when making small, targeted edits to a file that "
+    f"relevant log lines back to the user. Prefer {PATCH_YAML_TOOL} over "
+    f"{WRITE_YAML_TOOL} when making small, targeted edits to a file that "
     "already exists - it avoids resending the entire file's contents. Use "
-    "esphome_write_yaml only for a full rewrite, and esphome_create_config "
+    f"{WRITE_YAML_TOOL} only for a full rewrite, and {CREATE_CONFIG_TOOL} "
     "for a brand-new file."
+)
+
+# Appended to the prompt while ESPHome Device Builder's MCP server is connected.
+_DEVICE_BUILDER_PROMPT = (
+    " ESPHome Device Builder's own MCP tools are also set up in Home Assistant. "
+    "Where a tool here is marked DEPRECATED, use the Device Builder tool it "
+    "names instead if you have it; keep using these tools for device logs, "
+    f"{PATCH_YAML_TOOL}, {UPLOAD_TOOL} (flash without recompiling), "
+    f"{CLEAN_TOOL}, and non-YAML files."
 )
 
 # Appended to the prompt only when the 'extra file access' option is enabled.
@@ -1352,16 +1530,31 @@ _EXTRA_FILES_PROMPT = (
 )
 
 
-class ESPHomeBuilderAPI(llm.API):
-    """LLM API exposing the ESPHome development cycle."""
+@callback
+def async_get_tools(
+    hass: HomeAssistant, llm_context: llm.LLMContext, api_id: str
+) -> LLMTools | None:
+    """Add the ESPHome tools to the built-in "Home Assistant" LLM API.
 
-    def __init__(self, hass: HomeAssistant) -> None:
-        super().__init__(hass=hass, id=API_ID, name=API_NAME)
-
-    async def async_get_api_instance(
-        self, llm_context: llm.LLMContext
-    ) -> llm.APIInstance:
-        tools: list[llm.Tool] = [
+    That API is admin-only, which matches the ESPHome add-on (``panel_admin``):
+    the Supervisor rejects ingress sessions for non-admin users anyway. Nothing
+    is offered to other APIs (such as Assist) or while the integration has no
+    loaded config entry.
+    """
+    if api_id != llm.LLM_API_HOME_ASSISTANT:
+        return None
+    if not hass.config_entries.async_loaded_entries(DOMAIN):
+        return None
+    prompt = _API_PROMPT
+    if _allow_extra_files(hass):
+        prompt += _EXTRA_FILES_PROMPT
+    if any(
+        entry.state is ConfigEntryState.LOADED
+        for entry in device_builder_mcp_entries(hass)
+    ):
+        prompt += _DEVICE_BUILDER_PROMPT
+    return LLMTools(
+        tools=[
             ListAddonsTool(),
             ListDevicesTool(),
             ReadYamlTool(),
@@ -1376,13 +1569,6 @@ class ESPHomeBuilderAPI(llm.API):
             RunTool(),
             LogsTool(),
             JobStatusTool(),
-        ]
-        api_prompt = _API_PROMPT
-        if _allow_extra_files(self.hass):
-            api_prompt += _EXTRA_FILES_PROMPT
-        return llm.APIInstance(
-            api=self,
-            api_prompt=api_prompt,
-            llm_context=llm_context,
-            tools=tools,
-        )
+        ],
+        prompt=prompt,
+    )

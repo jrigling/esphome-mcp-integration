@@ -1,4 +1,4 @@
-"""Tool-level tests for esphome_logs and esphome_job_status.
+"""Tool-level tests for the logs and job_status tools.
 
 They run the real tools against Home Assistant's ``llm`` helper types. The
 device side is the real ``async_stream_device_logs`` driven by a fake
@@ -122,6 +122,8 @@ RACE_DEVICE = {"name": "thingy-race", "configuration": "thingy-race.yaml", "addr
 RACE_ENTRY = FakeEntry({"host": "10.0.0.5", "port": 6053, "noise_psk": "k", "password": None,
                         "device_name": "thingy-race"})
 
+SHARED_ZEROCONF = object()  # stands in for HA's shared HaAsyncZeroconf
+
 
 @pytest.fixture
 def wire(monkeypatch):
@@ -147,9 +149,13 @@ def wire(monkeypatch):
             client = FakeDeviceClient(device_messages or [], interval, forever)
             return await real_stream(address, client_factory=lambda: client, **kwargs)
 
+        async def fake_get_async_instance(hass):
+            return SHARED_ZEROCONF
+
         monkeypatch.setattr(bridge, "_async_dashboard", fake_dashboard)
         monkeypatch.setattr(bridge, "_async_build_client", fake_build_client)
         monkeypatch.setattr(bridge, "async_stream_device_logs", fake_stream)
+        monkeypatch.setattr(bridge.zeroconf, "async_get_async_instance", fake_get_async_instance)
         return state
 
     return configure
@@ -163,11 +169,13 @@ CTX = ha_llm.LLMContext(platform="test", context=None, language=None, assistant=
 
 
 async def logs(hass, **args):
-    return await bridge.LogsTool().async_call(hass, call(bridge.LogsTool(), **args), CTX)
+    result = await bridge.LogsTool().async_call(hass, call(bridge.LogsTool(), **args), CTX)
+    return result.data
 
 
 async def status(hass, **args):
-    return await bridge.JobStatusTool().async_call(hass, call(bridge.JobStatusTool(), **args), CTX)
+    result = await bridge.JobStatusTool().async_call(hass, call(bridge.JobStatusTool(), **args), CTX)
+    return result.data
 
 
 # ---- device mode: the #10 fix and filtering ----------------------------------
@@ -186,6 +194,15 @@ async def test_device_capture_returns_lines_and_requests_very_verbose(wire):
     assert resp["ended_by"] == "window"
     assert FakeDeviceClient.instances[0].subscribe_args == {"log_level": 7, "dump_config": False}
     assert state["captured_kwargs"][0]["max_seconds"] == 1
+
+
+async def test_device_capture_uses_ha_shared_zeroconf(wire):
+    """The device stream must get HA's shared zeroconf: aioesphomeapi would
+    otherwise create its own for .local names and close HA's on disconnect."""
+    state = wire(device_messages=[dev("I", "race", "Lap 1")])
+    hass = FakeHass([RACE_ENTRY])
+    await logs(hass, configuration="thingy-race.yaml", max_seconds=1)
+    assert state["captured_kwargs"][0]["zeroconf_instance"] is SHARED_ZEROCONF
 
 
 async def test_level_tags_search_and_context_are_applied(wire):
@@ -319,7 +336,7 @@ async def test_background_capture_then_poll(wire):
     started = await logs(hass, configuration="thingy-race.yaml", background=True, max_seconds=1)
     assert started["status"] == "running"
     assert started["kind"] == "logs"
-    assert "esphome_job_status" in started["note"]
+    assert bridge.JOB_STATUS_TOOL in started["note"]
 
     done = await status(hass, job_id=started["job_id"], wait_seconds=5)
     assert done["status"] == "done"
