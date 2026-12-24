@@ -112,6 +112,7 @@ DEVICE_BUILDER_REPLACEMENTS = {
     READ_YAML_TOOL: "get_config",
     CREATE_CONFIG_TOOL: "create_device",
     WRITE_YAML_TOOL: "update_config",
+    PATCH_YAML_TOOL: "edit_config",
     ADD_SECRET_TOOL: "set_secret",
     VALIDATE_TOOL: "validate_config",
     COMPILE_TOOL: "compile",
@@ -810,7 +811,7 @@ class PatchYamlTool(_Tool):
     annotations = llm.ToolAnnotations(
         read_only=False, destructive=True, idempotent=False, open_world=False
     )
-    description = (
+    description = _deprecated(PATCH_YAML_TOOL) + (
         "Edit an existing file in /config/esphome by replacing one or more "
         "exact text snippets, instead of resending the whole file's content "
         f"like {WRITE_YAML_TOOL} requires. Each patch's 'old_string' must "
@@ -1516,9 +1517,9 @@ _API_PROMPT = (
 _DEVICE_BUILDER_PROMPT = (
     " ESPHome Device Builder's own MCP tools are also set up in Home Assistant. "
     "Where a tool here is marked DEPRECATED, use the Device Builder tool it "
-    "names instead if you have it; keep using these tools for device logs, "
-    f"{PATCH_YAML_TOOL}, {UPLOAD_TOOL} (flash without recompiling), "
-    f"{CLEAN_TOOL}, and non-YAML files."
+    "names instead if you have it; keep using these tools for non-YAML "
+    f"files, {LOGS_TOOL} (background capture, text search), {UPLOAD_TOOL} "
+    f"(flash without recompiling) and {CLEAN_TOOL}."
 )
 
 # Appended to the prompt only when the 'extra file access' option is enabled.

@@ -32,7 +32,7 @@
   "issues": {
     "device_builder_mcp_overlap": {
       "title": "Some ESPHome MCP Bridge tools are deprecated",
-      "description": "ESPHome Device Builder's own MCP server is set up in Home Assistant, and it provides tools that replace these bridge tools: list_devices, read_yaml (YAML files), create_config, write_yaml, add_secret, validate, compile and run. They are marked deprecated and will be removed in a future release.\n\nThe bridge keeps the tools Device Builder lacks: upload without recompiling, clean, and non-YAML files. Its device logs and patch_yaml tools also stay; Device Builder 1.30 and later offers get_logs and edit_config for these.\n\nBefore switching an agent over, note that Home Assistant doesn't restrict Device Builder's MCP tools to admin users, and its get_config tool can read secrets.yaml. Only give that LLM API to agents and users you'd trust with flashing firmware."
+      "description": "ESPHome Device Builder's own MCP server is set up in Home Assistant, and it provides tools that replace these bridge tools: list_devices, read_yaml, create_config, write_yaml and patch_yaml (for device YAML), add_secret, validate, compile and run. They are marked deprecated and will be removed in a future release.\n\nThe bridge keeps what Device Builder lacks: non-YAML files, device logs with background capture and text search, upload without recompiling, and clean.\n\nBefore switching an agent over, note that Home Assistant doesn't restrict Device Builder's MCP tools to admin users, and its get_config tool can read secrets.yaml. Only give that LLM API to agents and users you'd trust with flashing firmware."
     }
   }
 }

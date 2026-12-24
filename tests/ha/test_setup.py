@@ -220,6 +220,7 @@ DEPRECATED = {
     bridge.READ_YAML_TOOL,
     bridge.CREATE_CONFIG_TOOL,
     bridge.WRITE_YAML_TOOL,
+    bridge.PATCH_YAML_TOOL,
     bridge.ADD_SECRET_TOOL,
     bridge.VALIDATE_TOOL,
     bridge.COMPILE_TOOL,
@@ -233,6 +234,15 @@ def test_overlapping_tools_are_marked_deprecated() -> None:
         marked = tool.description.startswith("DEPRECATED:")
         assert marked == (tool.name in DEPRECATED), tool.name
     assert set(bridge.DEVICE_BUILDER_REPLACEMENTS) == DEPRECATED
+
+
+def test_device_builder_prompt_keeps_only_bridge_only_tools() -> None:
+    """While Device Builder's MCP is set up, agents keep logs (its get_logs lacks
+    background capture and search) but are steered off patch_yaml."""
+    prompt = bridge._DEVICE_BUILDER_PROMPT
+    assert bridge.LOGS_TOOL in prompt
+    assert bridge.PATCH_YAML_TOOL not in prompt
+    assert bridge.LOGS_TOOL not in bridge.DEVICE_BUILDER_REPLACEMENTS
 
 
 def test_device_builder_entries_match_esphome_slugs_only() -> None:
