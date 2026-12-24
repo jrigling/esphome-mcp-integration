@@ -182,16 +182,20 @@ Device Builder's tools.
 | `esphome_mcp_bridge__read_yaml` (YAML files) | `get_config` |
 | `esphome_mcp_bridge__create_config` | `create_device`, then `update_config` |
 | `esphome_mcp_bridge__write_yaml` | `update_config` (refuses stale writes; keeps version history) |
+| `esphome_mcp_bridge__patch_yaml` | `edit_config` (same exact-text edits, plus a hash check that refuses stale edits) |
 | `esphome_mcp_bridge__add_secret` | `set_secret` (+ `list_secret_names`) |
 | `esphome_mcp_bridge__validate` | `validate_config` |
 | `esphome_mcp_bridge__compile` | `compile`, then `get_job` |
 | `esphome_mcp_bridge__run` | `install`, then `get_job` |
 
-The bridge keeps what Device Builder doesn't have: `upload` without
-recompiling, `clean`, non-YAML files (extra file access), and `job_status` for
-those. It also keeps `logs` (background capture, text search with context) and
-`patch_yaml` for now. Device Builder 1.30 and later covers these with
-`get_logs` and `edit_config`.
+The file tools stay for non-YAML files (extra file access), which Device
+Builder can't edit. The bridge also keeps what Device Builder doesn't have:
+`upload` without recompiling, `clean`, and `job_status` for those.
+
+`logs` is not deprecated. Device Builder 1.30's `get_logs` covers a basic
+capture (and adds MQTT logging), but it has no background capture, early stop,
+text search with context, or tag exclusion. Its captures of up to 300 s also
+run into the roughly 45 s cutoff of proxies such as Nabu Casa.
 
 Before you point an agent at Device Builder's tools, be aware of these gaps:
 
